@@ -45,13 +45,18 @@ func RegisterInoReaderTools(s *Server, client *inoreader.Client, authReader Auth
 			tok, err := authReader.LoadToken()
 			if err != nil {
 				if errors.Is(err, auth.ErrNotAuthenticated) {
+					configured := authReader.HasClientCredentials()
+					nextStep := "Run `inoreader-mcp login` in your terminal to complete browser OAuth2 login."
+					if !configured {
+						nextStep = "Run `inoreader-mcp set-credentials --id <app-id>` (or set INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET) and then `inoreader-mcp login`."
+					}
 					return map[string]any{
 						"authenticated":     false,
-						"client_configured": authReader.HasClientCredentials(),
-						"next_step":         "Run `inoreader-mcp login` in your terminal to complete browser OAuth2 login.",
+						"client_configured": configured,
+						"next_step":         nextStep,
 					}, nil
 				}
-				return nil, err
+				return nil, errors.New("failed to read authentication status from OS keychain")
 			}
 			now := time.Now().UTC()
 			resp := map[string]any{

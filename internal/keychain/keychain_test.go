@@ -76,3 +76,12 @@ func TestEncodeDecodeSecretNeverStartsWithDash(t *testing.T) {
 		t.Fatalf("roundtrip mismatch: got %x", dec)
 	}
 }
+
+func TestDefaultAndClientCredentialsAccountsValid(t *testing.T) {
+	if err := validateKey(ServiceName, DefaultAccount); err != nil {
+		t.Fatalf("DefaultAccount invalid: %v", err)
+	}
+	if err := validateKey(ServiceName, ClientCredentialsAccount); err != nil {
+		t.Fatalf("ClientCredentialsAccount invalid: %v", err)
+	}
+}

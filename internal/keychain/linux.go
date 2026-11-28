@@ -61,7 +61,8 @@ func (l *linuxStore) Get(service, account string) ([]byte, error) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && strings.TrimSpace(stdout.String()) == "" && strings.TrimSpace(stderr.String()) == "" {
+		if ctx.Err() == nil && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 &&
+			strings.TrimSpace(stdout.String()) == "" && strings.TrimSpace(stderr.String()) == "" {
 			return nil, ErrNotFound
 		}
 		if msg := sanitizeKeychainError(stderr.String()); msg != "" {

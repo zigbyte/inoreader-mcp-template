@@ -36,13 +36,18 @@ const (
 	DefaultScope       = "read write"
 	pinnedOAuthHost    = "www.inoreader.com"
 
-	refreshSkew      = 2 * time.Minute
-	maxTokenRespSize = 64 * 1024 // 64 KiB
-	loginTimeout     = 3 * time.Minute
+	refreshSkew            = 2 * time.Minute
+	maxTokenRespSize       = 64 * 1024 // 64 KiB
+	maxClientCredBytes     = 512
+	maxClientCredBlobBytes = 4096
+	loginTimeout           = 3 * time.Minute
 )
 
 // ErrNotAuthenticated indicates no OAuth tokens exist in the keychain.
 var ErrNotAuthenticated = errors.New("not authenticated: run `inoreader-mcp login` first")
+
+// ErrPartialClientCredentials indicates only one of client_id or client_secret was provided.
+var ErrPartialClientCredentials = errors.New("partial client credentials: set both INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET, or neither")
 
 // Token represents an InoReader OAuth2 token set stored in the OS keychain.
 type Token struct {
@@ -74,26 +79,29 @@ func (t *Token) IsExpired(now time.Time) bool {
 
 // Config configures the OAuth2 manager.
 type Config struct {
-	ClientID     string
-	ClientSecret string
-	RedirectURI  string
-	Scope        string
-	AuthURL      string
-	TokenURL     string
-	ServiceName  string
-	AccountName  string
-	Store        keychain.Store
-	HTTPClient   *http.Client
-	OpenBrowser  func(string) error
-	Now          func() time.Time
+	ClientID                   string
+	ClientSecret               string
+	DisableKeychainCredentials bool
+	RedirectURI                string
+	Scope                      string
+	AuthURL                    string
+	TokenURL                   string
+	ServiceName                string
+	AccountName                string
+	Store                      keychain.Store
+	HTTPClient                 *http.Client
+	OpenBrowser                func(string) error
+	Now                        func() time.Time
 }
 
 // Manager handles OAuth2 browser login, keychain persistence, in-memory token caching,
-// and concurrency-safe automatic token refresh.
+// lazy keychain client-credential fallback, and concurrency-safe automatic token refresh.
 type Manager struct {
-	cfg    Config
-	mu     sync.Mutex
-	cached *Token
+	cfg         Config
+	mu          sync.Mutex
+	cached      *Token
+	credSource  string // "env", "keychain", or "none"
+	credsLoaded bool
 }
 
 // NewManager creates an OAuth2 Manager with safe defaults.
@@ -102,6 +110,15 @@ func NewManager(cfg Config) (*Manager, error) {
 	cfg.ClientSecret = strings.TrimSpace(cfg.ClientSecret)
 	cfg.RedirectURI = strings.TrimSpace(cfg.RedirectURI)
 	cfg.Scope = strings.TrimSpace(cfg.Scope)
+
+	if (cfg.ClientID == "") != (cfg.ClientSecret == "") {
+		return nil, ErrPartialClientCredentials
+	}
+	if cfg.ClientID != "" {
+		if err := validateClientCredentials(cfg.ClientID, cfg.ClientSecret); err != nil {
+			return nil, err
+		}
+	}
 
 	if cfg.RedirectURI == "" {
 		cfg.RedirectURI = DefaultRedirectURI
@@ -140,7 +157,13 @@ func NewManager(cfg Config) (*Manager, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Manager{cfg: cfg}, nil
+
+	m := &Manager{cfg: cfg, credSource: "none"}
+	if cfg.ClientID != "" && cfg.ClientSecret != "" {
+		m.credSource = "env"
+		m.credsLoaded = true
+	}
+	return m, nil
 }
 
 func hardenHTTPClient(in *http.Client) *http.Client {
@@ -198,9 +221,22 @@ func validateLoopbackRedirectURI(raw string) error {
 	return nil
 }
 
-// HasClientCredentials reports whether ClientID and ClientSecret are configured.
+// HasClientCredentials reports whether ClientID and ClientSecret are configured
+// (via environment/config or lazily loaded from the OS keychain).
 func (m *Manager) HasClientCredentials() bool {
-	return m.cfg.ClientID != "" && m.cfg.ClientSecret != ""
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, secret, _ := m.resolveClientCredentialsLocked()
+	return id != "" && secret != ""
+}
+
+// ClientCredentialsSource reports where active client credentials come from:
+// "env", "keychain", or "none".
+func (m *Manager) ClientCredentialsSource() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, _, _ = m.resolveClientCredentialsLocked()
+	return m.credSource
 }
 
 // LoadToken reads the stored token (using the in-memory cache when warm) without refreshing.
@@ -264,41 +300,116 @@ type ClientCredentials struct {
 	ClientSecret string `json:"client_secret"`
 }
 
-// SaveClientCredentials stores OAuth2 client_id + client_secret in the OS keychain.
-func (m *Manager) SaveClientCredentials(clientID, clientSecret string) error {
+func validateClientCredentials(clientID, clientSecret string) error {
 	if clientID == "" || clientSecret == "" {
 		return errors.New("both client_id and client_secret must be non-empty")
+	}
+	if len(clientID) > maxClientCredBytes || len(clientSecret) > maxClientCredBytes {
+		return fmt.Errorf("client credentials exceed maximum length of %d bytes", maxClientCredBytes)
+	}
+	for _, s := range []string{clientID, clientSecret} {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c < 0x21 || c > 0x7e {
+				return errors.New("client credentials must contain only printable non-whitespace ASCII characters")
+			}
+		}
+	}
+	return nil
+}
+
+// SaveClientCredentials trims, validates, and stores OAuth2 client_id + client_secret in the OS keychain.
+func (m *Manager) SaveClientCredentials(clientID, clientSecret string) error {
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+	if err := validateClientCredentials(clientID, clientSecret); err != nil {
+		return err
 	}
 	payload, err := json.Marshal(ClientCredentials{ClientID: clientID, ClientSecret: clientSecret})
 	if err != nil {
 		return fmt.Errorf("marshal client credentials: %w", err)
 	}
-	return m.cfg.Store.Set(m.cfg.ServiceName, keychain.ClientCredentialsAccount, payload)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.cfg.Store.Set(m.cfg.ServiceName, keychain.ClientCredentialsAccount, payload); err != nil {
+		return err
+	}
+	if m.credSource != "env" {
+		m.cfg.ClientID = clientID
+		m.cfg.ClientSecret = clientSecret
+		m.credSource = "keychain"
+		m.credsLoaded = true
+	}
+	return nil
 }
 
 // LoadClientCredentials reads OAuth2 client_id + client_secret from the OS keychain.
-// Returns empty strings if not found (not an error).
-func (m *Manager) LoadClientCredentials() (clientID, clientSecret string) {
+// Returns keychain.ErrNotFound if no credentials are stored.
+func (m *Manager) LoadClientCredentials() (ClientCredentials, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loadClientCredentialsFromStoreLocked()
+}
+
+func (m *Manager) loadClientCredentialsFromStoreLocked() (ClientCredentials, error) {
 	raw, err := m.cfg.Store.Get(m.cfg.ServiceName, keychain.ClientCredentialsAccount)
 	if err != nil {
 		if errors.Is(err, keychain.ErrNotFound) {
-			return "", ""
+			return ClientCredentials{}, keychain.ErrNotFound
 		}
-		// Best-effort: log to stderr but don't fail — env vars may still provide them.
-		fmt.Fprintf(os.Stderr, "warning: could not read client credentials from keychain: %v\n", err)
-		return "", ""
+		return ClientCredentials{}, errors.New("could not read client credentials from OS keychain")
+	}
+	if len(raw) > maxClientCredBlobBytes {
+		return ClientCredentials{}, errors.New("corrupt client credentials in OS keychain: payload too large")
 	}
 	var creds ClientCredentials
 	if err := json.Unmarshal(raw, &creds); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: corrupt client credentials in keychain: %v\n", err)
-		return "", ""
+		return ClientCredentials{}, errors.New("corrupt client credentials in OS keychain")
 	}
-	return creds.ClientID, creds.ClientSecret
+	creds.ClientID = strings.TrimSpace(creds.ClientID)
+	creds.ClientSecret = strings.TrimSpace(creds.ClientSecret)
+	if err := validateClientCredentials(creds.ClientID, creds.ClientSecret); err != nil {
+		return ClientCredentials{}, errors.New("invalid client credentials in OS keychain")
+	}
+	return creds, nil
+}
+
+func (m *Manager) resolveClientCredentialsLocked() (string, string, error) {
+	if m.credsLoaded {
+		return m.cfg.ClientID, m.cfg.ClientSecret, nil
+	}
+	if m.cfg.DisableKeychainCredentials {
+		return "", "", nil
+	}
+	creds, err := m.loadClientCredentialsFromStoreLocked()
+	if err != nil {
+		if errors.Is(err, keychain.ErrNotFound) {
+			return "", "", nil
+		}
+		return "", "", err
+	}
+	m.cfg.ClientID = creds.ClientID
+	m.cfg.ClientSecret = creds.ClientSecret
+	m.credSource = "keychain"
+	m.credsLoaded = true
+	return m.cfg.ClientID, m.cfg.ClientSecret, nil
 }
 
 // DeleteClientCredentials removes stored client credentials from the OS keychain.
 func (m *Manager) DeleteClientCredentials() error {
-	return m.cfg.Store.Delete(m.cfg.ServiceName, keychain.ClientCredentialsAccount)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.cfg.Store.Delete(m.cfg.ServiceName, keychain.ClientCredentialsAccount); err != nil {
+		return err
+	}
+	if m.credSource == "keychain" {
+		m.cfg.ClientID = ""
+		m.cfg.ClientSecret = ""
+		m.credSource = "none"
+		m.credsLoaded = false
+	}
+	return nil
 }
 
 // GetAccessToken returns a valid access token, automatically refreshing if expired.
@@ -335,15 +446,19 @@ func (m *Manager) RefreshToken(ctx context.Context, failedAccessToken string) (*
 	if current.RefreshToken == "" {
 		return nil, errors.New("oauth token expired and no refresh_token is available; run `inoreader-mcp login` again")
 	}
-	if !m.HasClientCredentials() {
-		return nil, errors.New("cannot refresh token: INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET must be set")
+	clientID, clientSecret, cerr := m.resolveClientCredentialsLocked()
+	if cerr != nil {
+		return nil, fmt.Errorf("cannot refresh token: %w", cerr)
+	}
+	if clientID == "" || clientSecret == "" {
+		return nil, errors.New("cannot refresh token: set INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET or run `inoreader-mcp set-credentials`")
 	}
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {current.RefreshToken},
-		"client_id":     {m.cfg.ClientID},
-		"client_secret": {m.cfg.ClientSecret},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
 	}
 	tok, err := m.requestToken(ctx, form)
 	if err != nil {
@@ -365,8 +480,14 @@ func (m *Manager) RefreshToken(ctx context.Context, failedAccessToken string) (*
 // Login runs the browser-based OAuth2 authorization code flow using a local loopback callback server.
 // Status messages are written to statusOut (typically os.Stderr) so stdout remains clean.
 func (m *Manager) Login(ctx context.Context, statusOut io.Writer) (*Token, error) {
-	if !m.HasClientCredentials() {
-		return nil, errors.New("INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET must be set before login")
+	m.mu.Lock()
+	clientID, clientSecret, cerr := m.resolveClientCredentialsLocked()
+	m.mu.Unlock()
+	if cerr != nil {
+		return nil, fmt.Errorf("cannot start login: %w", cerr)
+	}
+	if clientID == "" || clientSecret == "" {
+		return nil, errors.New("client credentials not configured: run `inoreader-mcp set-credentials` or set INOREADER_CLIENT_ID and INOREADER_CLIENT_SECRET")
 	}
 	u, err := url.Parse(m.cfg.RedirectURI)
 	if err != nil {
@@ -490,7 +611,7 @@ func (m *Manager) Login(ctx context.Context, statusOut io.Writer) (*Token, error
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	authURL, err := m.buildAuthURL(actualRedirectURI, state)
+	authURL, err := m.buildAuthURL(clientID, actualRedirectURI, state)
 	if err != nil {
 		return nil, err
 	}
@@ -521,8 +642,8 @@ func (m *Manager) Login(ctx context.Context, statusOut io.Writer) (*Token, error
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {authCode},
-		"client_id":     {m.cfg.ClientID},
-		"client_secret": {m.cfg.ClientSecret},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
 		"redirect_uri":  {actualRedirectURI},
 	}
 
@@ -547,13 +668,13 @@ func isExpectedLoopbackHost(hostHeader, port string) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-func (m *Manager) buildAuthURL(redirectURI, state string) (string, error) {
+func (m *Manager) buildAuthURL(clientID, redirectURI, state string) (string, error) {
 	u, err := url.Parse(m.cfg.AuthURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid auth URL: %w", err)
 	}
 	q := u.Query()
-	q.Set("client_id", m.cfg.ClientID)
+	q.Set("client_id", clientID)
 	q.Set("redirect_uri", redirectURI)
 	q.Set("response_type", "code")
 	q.Set("scope", m.cfg.Scope)

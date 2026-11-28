@@ -92,8 +92,11 @@ func (w *windowsStore) Get(service, account string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return nil, ErrNotFound
+	if _, err := os.Stat(target); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("windows DPAPI stat failed: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
